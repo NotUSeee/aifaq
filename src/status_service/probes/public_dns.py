@@ -27,6 +27,7 @@ cases apart:
 from __future__ import annotations
 
 import asyncio
+import functools
 import ipaddress
 import logging
 from dataclasses import dataclass, field
@@ -59,7 +60,29 @@ class PublicLookup:
 
 
 def parse_resolver_urls(raw: str) -> list[str]:
-    return [u.strip() for u in (raw or "").split(",") if u.strip()]
+    """The resolvers of PUBLIC_RESOLVER_URLS (comma separated). An entry that
+    is not an http(s) URL with a host is left out, with a warning once per
+    setting: one mistyped entry must not stop the check that runs when the
+    site cannot be reached."""
+    return list(_usable_urls(raw or ""))
+
+
+@functools.lru_cache(maxsize=8)
+def _usable_urls(raw: str) -> tuple[str, ...]:
+    usable: list[str] = []
+    for entry in (u.strip() for u in raw.split(",")):
+        if not entry:
+            continue
+        try:
+            url = httpx.URL(entry)
+            ok = url.scheme in ("https", "http") and bool(url.host)
+        except httpx.InvalidURL:
+            ok = False
+        if ok:
+            usable.append(entry)
+        else:
+            logger.warning("PUBLIC_RESOLVER_URLS: %r is not a usable URL, left out", entry)
+    return tuple(usable)
 
 
 async def _ask(client: httpx.AsyncClient, url: str, host: str) -> PublicLookup:
@@ -72,7 +95,7 @@ async def _ask(client: httpx.AsyncClient, url: str, host: str) -> PublicLookup:
             headers={"accept": "application/dns-json", "User-Agent": USER_AGENT},
             timeout=_TIMEOUT,
         )
-    except (httpx.HTTPError, OSError) as exc:
+    except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:  # InvalidURL is not an HTTPError
         return PublicLookup(UNREACHABLE, detail=type(exc).__name__)
     if r.status_code != 200:
         return PublicLookup(UNREACHABLE, detail=f"HTTP {r.status_code}")

@@ -11,6 +11,8 @@ outage, and a real one still is.
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
@@ -23,6 +25,7 @@ from status_service.probes.public_dns import (
     NO_ADDRESS,
     RESOLVED,
     UNREACHABLE,
+    parse_resolver_urls,
     resolve_public,
 )
 from status_service.scheduler import LOOKUP_ONLY_HERE_ERROR, MONITOR_SERVICE, Scheduler
@@ -219,6 +222,22 @@ async def test_without_resolvers_the_check_is_as_before(respx_mock):
     assert result.status == "down" and result.extra == {"attempts": 2}
 
 
+
+def test_a_mistyped_resolver_url_is_left_out(caplog):
+    raw = "https://1.1.1.1:443x/dns-query, https://8.8.8.8/resolve, ftp://x.example/y, nohost, https:///dns-query"
+    with caplog.at_level(logging.WARNING, logger="status_service.probes.public_dns"):
+        assert parse_resolver_urls(raw) == ["https://8.8.8.8/resolve"]
+    assert len([r for r in caplog.records if "left out" in r.getMessage()]) == 4
+    assert parse_resolver_urls("") == [] and parse_resolver_urls(" , ") == []
+
+
+@pytest.mark.asyncio
+async def test_a_resolver_url_httpx_cannot_read_is_unreachable_not_a_crash():
+    async with httpx.AsyncClient() as client:
+        answer = await resolve_public(client, HOST, ["https://1.1.1.1:443x/dns-query"])
+    assert answer.outcome == UNREACHABLE and answer.detail == "InvalidURL"
+
+
 # ── a whole cycle ─────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -364,4 +383,50 @@ async def test_a_healthy_cycle_asks_the_resolvers_nothing(respx_mock, sched):
     await sched._cycle()
     assert _statuses()["Public Site"] == "operational"
     assert not a.called and not b.called
+    await sched.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_mistyped_resolver_setting_does_not_stop_the_cycle(respx_mock, sched, monkeypatch):
+    """One entry httpx cannot read. Before, the cycle raised exactly when the
+    site could not be reached by name, and wrote no rows."""
+    monkeypatch.setenv("PUBLIC_RESOLVER_URLS", f"https://1.1.1.1:443x/dns-query,{RESOLVER_A}")
+    reset_settings()
+    s = Scheduler(get_settings())
+    _healthy(respx_mock)
+    respx_mock.get(f"{BASE}/readiness").mock(side_effect=httpx.ConnectTimeout("lookup took too long"))
+    a, _ = _resolvers(respx_mock, _answer(addresses=(ADDRESS,)))
+    respx_mock.get(AT_ADDRESS).mock(return_value=httpx.Response(200, json=READY))
+    sched.dns_state["dns"] = "down"
+    await s._cycle()
+
+    assert a.called
+    assert _statuses()["Public Site"] == "operational"
+    assert _open_incidents() == set()
+    await s.aclose()
+    await sched.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_site_down_at_its_address_while_our_lookups_fail_is_still_an_outage(respx_mock, sched):
+    """The control endpoints are asked by name, so while the router drops
+    lookups they fail too. A public resolver that answered this cycle already
+    shows the connection works: the outage is not hidden as "monitor offline"."""
+    _healthy(respx_mock)
+    await sched._cycle()                       # a healthy minute first
+
+    respx_mock.get(f"{BASE}/readiness").mock(side_effect=httpx.ConnectTimeout("lookup took too long"))
+    _resolvers(respx_mock, _answer(addresses=(ADDRESS,)))
+    respx_mock.get(AT_ADDRESS).mock(side_effect=httpx.ConnectError("connection refused"))
+    controls = [
+        respx_mock.get(url).mock(side_effect=httpx.ConnectError("[Errno -3] Temporary failure in name resolution"))
+        for url in CONTROLS
+    ]
+    sched.dns_state["dns"] = "down"
+    await sched._cycle()
+
+    st = _statuses()
+    assert st["Public Site"] == "down"
+    assert _open_incidents() == {"Public Site"}
+    assert not any(c.called for c in controls)
     await sched.aclose()

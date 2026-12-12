@@ -30,7 +30,7 @@ from .probes.proxy import (
     probe_status_shards,
     results_from_status_body,
 )
-from .probes.public_dns import RESOLVED, parse_resolver_urls, resolve_public
+from .probes.public_dns import NO_ADDRESS, RESOLVED, parse_resolver_urls, resolve_public
 from .probes.ssl import probe_ssl
 
 logger = logging.getLogger("status_service.scheduler")
@@ -276,7 +276,14 @@ class Scheduler:
         # answered: their reports reached us, so our connection works.)
         online: bool | None = None
         if readiness.status == "down" and not vantage:
-            online = await monitor_online(self._client, parse_control_urls(settings.monitor_control_urls))
+            if public_lookup in (RESOLVED, NO_ADDRESS):
+                # A public resolver answered over HTTPS, at its address, this
+                # cycle: our connection works. The control endpoints are asked
+                # by name, and while the router drops lookups they would say
+                # "offline" and hide a site that is down at its address too.
+                online = True
+            else:
+                online = await monitor_online(self._client, parse_control_urls(settings.monitor_control_urls))
         monitor_offline = online is False
 
         if monitor_offline:
