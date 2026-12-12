@@ -18,6 +18,15 @@ The page's job is to report what happened. Three rules keep it honest:
    then checks its own internet connection against `MONITOR_CONTROL_URLS`.
    If none of those answer, the fault is the monitor's: the cycle is stored
    as `unknown` ("no data"), never as downtime.
+   Before that, an attempt that got no connection at all asks public
+   resolvers over HTTPS, at an address (`PUBLIC_RESOLVER_URLS`: 1.1.1.1 and
+   8.8.8.8), where the site is, and checks the site at that address. The
+   router on the monitor's network answers every lookup itself and now and
+   then not at all, which put a website incident on the page several times a
+   day while the site was fine. A name the public resolvers cannot find
+   either is still an outage, and so is a site that does not answer at its
+   address. A failed lookup of our own counts against "Domain lookup" only
+   when the public resolvers cannot find the name either.
 2. **Nothing is guessed.** When the website is confirmed unreachable, the
    services behind it cannot be read. They are stored as `unknown`, not
    `down`. (They used to be written `down`, which copied every website blip
@@ -184,7 +193,8 @@ minutes after one, is marked as such.
 * Releases are rows in their own table. That table needs no schema version
   bump, so 1.3.0 rolls back to 1.2.0 by swapping the image and nothing else.
   1.3.1 only changes how a late live-test answer is judged and stores nothing
-  new, so it rolls back to 1.3.0 the same way.
+  new, so it rolls back to 1.3.0 the same way. 1.3.2 (public resolvers when
+  the website check gets no connection) stores nothing new either.
 
 The sender lives in the platform repository (`infra/status_release.py`, called
 from `cloudbuild.yaml` and `infra/deploy-prod.sh`).

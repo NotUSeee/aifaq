@@ -53,6 +53,7 @@ HEARTBEAT_PING_URL=https://hc-ping.com/<uuid>
 # How a failed website check is confirmed (defaults shown; usually leave alone)
 PROBE_ATTEMPTS=3
 MONITOR_CONTROL_URLS=https://www.gstatic.com/generate_204,https://cloudflare.com/cdn-cgi/trace
+PUBLIC_RESOLVER_URLS=https://1.1.1.1/dns-query,https://8.8.8.8/resolve
 
 # Litestream backups to Cloudflare R2 (optional)
 LITESTREAM_REPLICA_URL=s3://mmo-maid-status-backups/status.db?endpoint=https://<account-id>.r2.cloudflarestorage.com&region=auto&force-path-style=true

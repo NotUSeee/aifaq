@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,7 +17,12 @@ from .probes import ProbeResult, live_test
 from .probes.discord import probe_discord
 from .probes.discord_status import probe_discord_status
 from .probes.dns import probe_dns
-from .probes.http import NOT_MEASURED_ERROR, derive_db_redis, probe_readiness
+from .probes.http import (
+    NOT_MEASURED_ERROR,
+    PUBLIC_LOOKUP_KEY,
+    derive_db_redis,
+    probe_readiness,
+)
 from .probes.monitor import monitor_online, parse_control_urls
 from .probes.proxy import (
     PROXY_INTERNAL_SERVICES,
@@ -24,6 +30,7 @@ from .probes.proxy import (
     probe_status_shards,
     results_from_status_body,
 )
+from .probes.public_dns import RESOLVED, parse_resolver_urls, resolve_public
 from .probes.ssl import probe_ssl
 
 logger = logging.getLogger("status_service.scheduler")
@@ -35,6 +42,9 @@ PROBE_RETENTION_DAYS = 30  # prune probe_results past this, once per UTC day
 # out of every public list, uptime figure and incident.
 MONITOR_SERVICE = "__monitor__"
 MONITOR_OFFLINE_ERROR = "monitor offline"
+# Our lookup of the site's name failed, and public resolvers found its address
+# (probes/public_dns.py): the router on our network, not the domain.
+LOOKUP_ONLY_HERE_ERROR = "lookup failed here; public resolvers found the address"
 
 _STATUS_RANK = {"unknown": 0, "operational": 1, "degraded": 2, "down": 3}
 
@@ -217,12 +227,22 @@ class Scheduler:
         expected_proxy = self._expected_proxy_services()
 
         # ── Outside checks ────────────────────────────────────────────────
+        resolvers = parse_resolver_urls(settings.public_resolver_urls)
         readiness, body = await probe_readiness(
             self._client, settings.probe_base_url,
             attempts=settings.probe_attempts,
             retry_delay=settings.probe_retry_delay_seconds,
+            resolver_urls=resolvers,
         )
         dns = await probe_dns(settings.probe_base_url, attempts=2)
+        # What public resolvers say about the site's name, when someone asked
+        # them this cycle. The website check asks when it got no connection.
+        # A failed lookup next to a website that failed after connecting asks
+        # here, so the lookup row can tell our router from the domain.
+        public_lookup = (readiness.extra or {}).get(PUBLIC_LOOKUP_KEY)
+        host = urlsplit(settings.probe_base_url).hostname
+        if dns.status == "down" and readiness.status == "down" and public_lookup is None and resolvers and host:
+            public_lookup = (await resolve_public(self._client, host, resolvers)).outcome
 
         ssl: ProbeResult | None = None
         now_perf = time.perf_counter()
@@ -267,9 +287,15 @@ class Scheduler:
             dns = _no_data(dns.service_name, dns.source, MONITOR_OFFLINE_ERROR)
             body = {}
         elif dns.status == "down" and readiness.status != "down":
-            # The site just answered by name, so the domain resolves. A lookup
-            # that failed anyway is our resolver, not a broken domain.
+            # The site just answered (by name, or at the address public
+            # resolvers gave), so the domain resolves. A lookup that failed
+            # anyway is our resolver, not a broken domain.
             dns = _no_data(dns.service_name, dns.source, "lookup failed while the site answered")
+        elif dns.status == "down" and public_lookup == RESOLVED:
+            # The site did not answer, but its name is fine: public resolvers
+            # found the address. The website row carries the outage; the
+            # lookup that failed is the router on our network.
+            dns = _no_data(dns.service_name, dns.source, LOOKUP_ONLY_HERE_ERROR)
 
         results.append(readiness)
         results.extend(derive_db_redis(readiness, body))

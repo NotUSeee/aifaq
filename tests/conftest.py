@@ -27,6 +27,9 @@ def _isolated_settings(monkeypatch):
     monkeypatch.setenv("ADMIN_HMAC_SECRET", "test-secret-deadbeef")
     monkeypatch.setenv("ALERT_DISCORD_WEBHOOK_URL", "")
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "")
+    # The public resolvers (probes/public_dns.py) stay off unless a test
+    # switches them on: a test never asks the real 1.1.1.1 or 8.8.8.8.
+    monkeypatch.setenv("PUBLIC_RESOLVER_URLS", "")
     # No snapshot cache in tests: each assertion must see the rows just written.
     monkeypatch.setenv("API_CACHE_SECONDS", "0")
     reset_settings()

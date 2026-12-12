@@ -1,14 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from . import USER_AGENT, ProbeResult
+from .public_dns import RESOLVED, resolve_public
+
+logger = logging.getLogger("status_service.probes.http")
 
 DEGRADED_THRESHOLD_MS = 2000
+
+# Set on the website result when an attempt asked the public resolvers:
+# RESOLVED, NO_ADDRESS or UNREACHABLE (probes/public_dns.py). The scheduler
+# reads it to judge a failed lookup of its own.
+PUBLIC_LOOKUP_KEY = "public_lookup"
 
 # Written on rows for services we could not look at this cycle because the
 # website (our only window into the platform) was unreachable. remeasure.py
@@ -34,6 +44,7 @@ async def probe_readiness(
     base_url: str,
     attempts: int = 1,
     retry_delay: float = 2.0,
+    resolver_urls: list[str] | None = None,
 ) -> tuple[ProbeResult, dict[str, Any]]:
     """Hit /readiness, which returns dependency status (db, redis).
 
@@ -48,24 +59,77 @@ async def probe_readiness(
     ``attempts`` times, ``retry_delay`` seconds apart (growing a little
     each time), and only reported when every attempt failed. Anything
     genuinely down fails the retries too.
+
+    Retries alone did not stop it: the router on the monitor's network
+    answers every lookup itself and can stay silent for longer than all
+    the attempts take (probes/public_dns.py). So when an attempt gets no
+    connection at all and ``resolver_urls`` are given, that attempt asks
+    the public resolvers where the site is and tries once more at that
+    address. An attempt that connected and then failed (an error status,
+    no answer in time) is the site's own answer and is not tried again
+    this way.
     """
     attempts = max(1, int(attempts))
-    result, body = await _readiness_once(client, base_url)
+    result, body = await _attempt(client, base_url, resolver_urls)
     tries = 1
     while result.status == "down" and tries < attempts:
         await asyncio.sleep(max(0.0, retry_delay) * tries)
-        result, body = await _readiness_once(client, base_url)
+        result, body = await _attempt(client, base_url, resolver_urls)
         tries += 1
     if result.status == "down":
         result.extra = {**(result.extra or {}), "attempts": tries}
     return result, body
 
 
-async def _readiness_once(client: httpx.AsyncClient, base_url: str) -> tuple[ProbeResult, dict[str, Any]]:
+async def _attempt(
+    client: httpx.AsyncClient,
+    base_url: str,
+    resolver_urls: list[str] | None,
+) -> tuple[ProbeResult, dict[str, Any]]:
+    """One attempt: by name, then, when that got no connection, at the
+    address the public resolvers give."""
+    result, body, connected = await _readiness_once(client, base_url)
+    host = urlsplit(base_url).hostname
+    if result.status != "down" or connected or not resolver_urls or not host:
+        return result, body
+    lookup = await resolve_public(client, host, resolver_urls)
+    if lookup.outcome != RESOLVED:
+        logger.warning("website: no connection to %s, and public resolvers gave no address (%s: %s)",
+                       host, lookup.outcome, lookup.detail)
+        result.extra = {**(result.extra or {}), PUBLIC_LOOKUP_KEY: lookup.outcome}
+        return result, body
+    at_address, body, _connected = await _readiness_once(client, base_url, address=lookup.addresses[0])
+    if at_address.status == "down":
+        logger.warning("website: no connection to %s, nor at the address public resolvers gave (%s)",
+                       host, at_address.error)
+    else:
+        logger.info("website: no connection to %s by name (%s); it answered at the address public "
+                    "resolvers gave, so the lookup failed on the monitor's network", host, result.error)
+    at_address.extra = {**(at_address.extra or {}), PUBLIC_LOOKUP_KEY: RESOLVED}
+    return at_address, body
+
+
+async def _readiness_once(
+    client: httpx.AsyncClient,
+    base_url: str,
+    address: str | None = None,
+) -> tuple[ProbeResult, dict[str, Any], bool]:
+    """One request. With `address`, it goes to that address and still names
+    the site in the Host header and the TLS handshake, so the certificate is
+    checked against the site's name as usual. The last value says whether a
+    connection was made (False: the lookup or the connect itself failed)."""
     started = time.perf_counter()
     url = f"{base_url.rstrip('/')}/readiness"
+    headers = {"User-Agent": USER_AGENT}
+    extensions = None
+    if address:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        headers["Host"] = parts.netloc
+        extensions = {"sni_hostname": host}
+        url = parts._replace(netloc=address if parts.port is None else f"{address}:{parts.port}").geturl()
     try:
-        r = await client.get(url, headers={"User-Agent": USER_AGENT})
+        r = await client.get(url, headers=headers, extensions=extensions)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         body: dict[str, Any] = {}
         try:
@@ -84,8 +148,8 @@ async def _readiness_once(client: httpx.AsyncClient, base_url: str) -> tuple[Pro
             extra=body,
             error=None if status != "down" else f"HTTP {r.status_code}",
         )
-        return result, body
-    except httpx.TimeoutException:
+        return result, body, True
+    except httpx.TimeoutException as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         return (
             ProbeResult(
@@ -96,6 +160,7 @@ async def _readiness_once(client: httpx.AsyncClient, base_url: str) -> tuple[Pro
                 source="external",
             ),
             {},
+            not isinstance(exc, httpx.ConnectTimeout),
         )
     except httpx.HTTPError as exc:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -108,6 +173,7 @@ async def _readiness_once(client: httpx.AsyncClient, base_url: str) -> tuple[Pro
                 source="external",
             ),
             {},
+            not isinstance(exc, httpx.ConnectError),
         )
 
 

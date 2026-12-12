@@ -20,6 +20,14 @@ class Settings(BaseSettings):
         "https://www.gstatic.com/generate_204,https://cloudflare.com/cdn-cgi/trace",
         alias="MONITOR_CONTROL_URLS",
     )
+    # Public resolvers asked over HTTPS, at an address, when the website check
+    # gets no connection at all: the router on the monitor's network answers
+    # every lookup itself and sometimes not at all (probes/public_dns.py). If
+    # they know the site's address, the check is made there. Blank switches
+    # this off.
+    public_resolver_urls: str = Field(
+        "https://1.1.1.1/dns-query,https://8.8.8.8/resolve", alias="PUBLIC_RESOLVER_URLS",
+    )
     # Discord's public status summary (Statuspage JSON). Blank hides the row.
     discord_status_url: str = Field(
         "https://discordstatus.com/api/v2/summary.json", alias="DISCORD_STATUS_URL",
